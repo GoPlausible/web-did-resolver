@@ -206,6 +206,43 @@ describe('web did resolver', () => {
       expect(result.didResolutionMetadata.message).toContain('ENOTFOUND')
     })
 
+    it.each([500, 502, 503, 429, 403, 525])(
+      'reports HTTP %i as internalError: the server did not answer, so nothing is known about the DID',
+      async (status) => {
+        fetchMock.mockResolvedValueOnce(new Response('busy', { status }))
+        const result = await didResolver.resolve(did)
+        expect(result.didDocument).toBeNull()
+        expect(result.didResolutionMetadata.error).toBe('internalError')
+        expect(result.didResolutionMetadata.message).toContain('Bad response')
+      },
+    )
+
+    it('reports HTTP 410 as notFound', async () => {
+      fetchMock.mockResolvedValueOnce(new Response('gone', { status: 410, statusText: 'Gone' }))
+      const result = await didResolver.resolve(did)
+      expect(result.didResolutionMetadata.error).toBe('notFound')
+    })
+
+    it('reports a redirect without a Location header as internalError', async () => {
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 302 }))
+      const result = await didResolver.resolve(did)
+      expect(result.didResolutionMetadata.error).toBe('internalError')
+      expect(result.didResolutionMetadata.message).toContain('without a Location header')
+    })
+
+    it('reports a connection that fails while the body arrives as networkError', async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"id":'))
+          controller.error(new Error('ECONNRESET'))
+        },
+      })
+      fetchMock.mockResolvedValueOnce(new Response(body, { status: 200 }))
+      const result = await didResolver.resolve(did)
+      expect(result.didResolutionMetadata.error).toBe('networkError')
+      expect(result.didResolutionMetadata.message).toContain('ECONNRESET')
+    })
+
     it('uses an injected fetch implementation', async () => {
       const custom = vi.fn<typeof fetch>().mockResolvedValueOnce(json(validResponse))
       const injected = new Resolver(getResolver({ fetch: custom }))

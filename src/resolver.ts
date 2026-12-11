@@ -39,6 +39,12 @@ const DEFAULT_TIMEOUT_MS = 6000
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 const DEFAULT_MAX_REDIRECTS = 3
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+/**
+ * The only statuses that say the document is not there. Any other error
+ * status (5xx, 429, 401/403, a CDN's 52x, …) says the server could not or
+ * would not answer, which is not a verdict about the DID.
+ */
+const NOT_FOUND_STATUSES = new Set([404, 410])
 
 type Settled = Required<Omit<WebResolverOptions, 'fetch'>> & { fetch: typeof fetch }
 
@@ -86,7 +92,14 @@ async function readBounded(res: Response, maxBytes: number): Promise<string> {
   const chunks: Uint8Array[] = []
   let total = 0
   for (;;) {
-    const { done, value } = await reader.read()
+    let step: ReadableStreamReadResult<Uint8Array>
+    try {
+      step = await reader.read()
+    } catch (error) {
+      // The connection failed while the body was arriving.
+      throw new ResolutionFailure('networkError', `reading the response failed: ${describe(error)}`)
+    }
+    const { done, value } = step
     if (done) break
     total += value.byteLength
     if (total > maxBytes) {
@@ -132,7 +145,9 @@ async function get(url: string, options: Settled): Promise<unknown> {
       }
       if (REDIRECT_STATUSES.has(res.status)) {
         const location = res.headers.get('location')
-        if (!location) throw new ResolutionFailure('notFound', `Bad response ${res.status} without a Location header`)
+        if (!location) {
+          throw new ResolutionFailure('internalError', `Bad response ${res.status} without a Location header`)
+        }
         if (hop >= options.maxRedirects) {
           throw new ResolutionFailure('notFound', `blocked by fetch policy: more than ${options.maxRedirects} redirects`)
         }
@@ -141,7 +156,9 @@ async function get(url: string, options: Settled): Promise<unknown> {
       }
       if (res.status >= 400) {
         // Upstream wording, kept for consumers that match on it.
-        throw new ResolutionFailure('notFound', `Bad response ${res.statusText}`)
+        const message = `Bad response ${res.statusText || res.status}`
+        await res.body?.cancel().catch(() => undefined)
+        throw new ResolutionFailure(NOT_FOUND_STATUSES.has(res.status) ? 'notFound' : 'internalError', message)
       }
       const text = await readBounded(res, options.maxResponseBytes)
       try {
